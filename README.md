@@ -1,8 +1,9 @@
 给微博V7提供更好的深色模式，点击
 [这里](https://raw.githubusercontent.com/cdwc233/weibo-better-darkmode/refs/heads/main/weibo-better-darkmode.user.js)
-通过脚本加载器安装
+通过脚本加载器安装，搭配[此插件](https://github.com/cdwc233/weibo-jiale/releases)提供更好的微博体验！
 
-<img width="376" height="99" alt="image" src="https://github.com/user-attachments/assets/826356ef-c64d-4bdb-bb58-f22f3c3ddead" />
+<img width="323" height="110" alt="image" src="https://github.com/user-attachments/assets/0a1ed549-e9e8-46c5-97f3-48fec9775b0e" />
+
 
 提供开/关或者跟随浏览器
 
