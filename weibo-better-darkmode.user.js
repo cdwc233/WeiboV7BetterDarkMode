@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         微博更好的深色模式
 // @namespace    local.weibo-better-dark-mode
-// @version      1.5.0
-// @description  给微博V7提供更好的深色模式
+// @version      1.6.0
+// @description  给微博V7提供更好的深色模式；内置信息流广告过滤（在接口响应层剔除，不留空白），可在油猴菜单中随时开关
 // @match        https://weibo.com/*
 // @match        https://www.weibo.com/*
 // @match        https://s.weibo.com/*
@@ -11,12 +11,156 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        unsafeWindow
 // @noframes
 // ==/UserScript==
 
 (() => {
     'use strict';
 
+    /* ------------------------------------------------------------------
+     * Part 1 - 信息流广告过滤
+     * ------------------------------------------------------------------
+     * 微博信息流是 vue-recycle-scroller 虚拟列表，每条微博的位置由布局引擎按高度
+     * 缓存硬编码定位。事后用 CSS/DOM 隐藏广告卡片，缓存的占位高度不会回收，
+     * 就会留下大块空白；强行挪动其它卡片又会与虚拟列表的按需渲染决策脱节。
+     * 唯一干净的做法是在数据到达前端之前就把广告条目剔除，让布局引擎从未见过广告。
+     * 本模块必须最早执行，因此挂在 @run-at document-start 并置于 IIFE 首位。
+     * ------------------------------------------------------------------ */
+    const feedFilterStorageKey = 'weibo-feed-ad-filter-enabled';
+    const feedMenuPrefix = '\u4fe1\u606f\u6d41\u5e7f\u544a\u8fc7\u6ee4\uff1a'; // 信息流广告过滤：
+    const feedMenuLabels = {
+        on: '\u5f00',  // 开
+        off: '\u5173'  // 关
+    };
+    const feedApiPattern = /\/ajax\/(feed|statuses)\/|\/ajax\/feed\?/;
+    const adTitlePattern = /\u5e7f\u544a|\u70ed\u63a8|\u70ed\u95e8/; // 广告|热推|热门
+    let feedFilterEnabled = readFeedFilterEnabled();
+
+    function readFeedFilterEnabled() {
+        return GM_getValue(feedFilterStorageKey, true) !== false;
+    }
+
+    // 判定一条微博数据是否为广告/推广（依据实测响应字段）。
+    function isAdItem(item) {
+        if (!item || typeof item !== 'object') return false;
+        if (item.promotion) return true;                                                // 硬广标记 {ad_tag, adtype, ...}
+        if (item.mblogtype !== undefined && Number(item.mblogtype) !== 0) return true;   // 0=正常 1=热推 2=广告
+        if (typeof item.mark === 'string' && item.mark.indexOf('mark_ad') !== -1) return true; // 广告埋点
+        if (item.ad_state || item.ad_marked) return true;                                // 其他接口变体字段
+        if (item.title && item.title.text && adTitlePattern.test(item.title.text)) return true; // 卡片角标
+        return false;
+    }
+
+    // 剔除 statuses 里的广告条目；since_id / max_id 翻页游标在顶层，不受影响。
+    function cleanFeedJson(text) {
+        try {
+            const data = JSON.parse(text);
+            if (!data || !Array.isArray(data.statuses) || data.statuses.length === 0) return text;
+            const filtered = data.statuses.filter((item) => !isAdItem(item));
+            if (filtered.length === data.statuses.length) return text; // 没有广告，原样返回
+            data.statuses = filtered;
+            return JSON.stringify(data);
+        } catch (error) {
+            return text; // 非 JSON 或解析失败，原样放行
+        }
+    }
+
+    // 优先拿真正的页面 window，避免沙箱环境下 patch 落在包装对象上。
+    function getPageWindow() {
+        try {
+            if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
+                return unsafeWindow.wrappedJSObject || unsafeWindow;
+            }
+        } catch (error) {
+            // 管理器不暴露 unsafeWindow 时退回当前作用域。
+        }
+        return window;
+    }
+
+    function installFeedFilter() {
+        const pageWindow = getPageWindow();
+        const PageXHR = pageWindow.XMLHttpRequest;
+        const textDescriptor = PageXHR && PageXHR.prototype
+            ? Object.getOwnPropertyDescriptor(PageXHR.prototype, 'responseText')
+            : null;
+        const PageResponse = pageWindow.Response || (typeof Response === 'function' ? Response : null);
+        const PageHeaders = pageWindow.Headers || (typeof Headers === 'function' ? Headers : null);
+
+        // ---- Hook XMLHttpRequest（axios 走这条路径）----
+        if (PageXHR && PageXHR.prototype && textDescriptor && typeof textDescriptor.get === 'function') {
+            const nativeOpen = PageXHR.prototype.open;
+            const nativeSend = PageXHR.prototype.send;
+
+            PageXHR.prototype.open = function (method, url) {
+                this.__weiboDarkFeedRequest = typeof url === 'string' && feedApiPattern.test(url);
+                return nativeOpen.apply(this, arguments);
+            };
+
+            PageXHR.prototype.send = function () {
+                const xhr = this;
+                if (xhr.__weiboDarkFeedRequest && (xhr.responseType === '' || xhr.responseType === 'text')) {
+                    try {
+                        Object.defineProperty(xhr, 'responseText', {
+                            configurable: true,
+                            get() {
+                                const raw = textDescriptor.get.call(xhr);
+                                // 开关在读取时判断，切换菜单后无需刷新即可生效。
+                                if (!feedFilterEnabled) return raw;
+                                const cache = xhr.__weiboDarkFeedCache;
+                                if (cache && cache.raw === raw) return cache.cleaned;
+                                const cleaned = cleanFeedJson(raw);
+                                xhr.__weiboDarkFeedCache = { raw, cleaned };
+                                return cleaned;
+                            }
+                        });
+                    } catch (error) {
+                        // defineProperty 失败则保留原生行为
+                    }
+                }
+                return nativeSend.apply(this, arguments);
+            };
+        }
+
+        // ---- Hook fetch（部分新代码走这条路径）----
+        const nativeFetch = pageWindow.fetch;
+        if (typeof nativeFetch === 'function' && PageResponse) {
+            pageWindow.fetch = function (input) {
+                const pending = nativeFetch.apply(this, arguments);
+                const url = typeof input === 'string' ? input : (input && input.url) || '';
+                if (!feedFilterEnabled || !url || !feedApiPattern.test(url)) return pending;
+                return pending.then((response) => {
+                    if (!response || !response.ok || typeof response.clone !== 'function') return response;
+                    return response.clone().text().then((text) => {
+                        const cleaned = cleanFeedJson(text);
+                        if (cleaned === text) return response; // 没有广告，直接复用原响应
+                        const init = { status: response.status, statusText: response.statusText };
+                        if (PageHeaders) {
+                            const headers = new PageHeaders();
+                            response.headers.forEach((value, key) => {
+                                // 响应体已改写并解压，长度和编码头必须丢弃。
+                                if (key === 'content-length' || key === 'content-encoding') return;
+                                headers.set(key, value);
+                            });
+                            init.headers = headers;
+                        }
+                        return new PageResponse(cleaned, init);
+                    });
+                });
+            };
+        }
+    }
+
+    try {
+        installFeedFilter();
+    } catch (error) {
+        // 广告过滤不可用时不影响深色模式。
+    }
+
+    /* ------------------------------------------------------------------
+     * Part 2 - 深色模式
+     * ------------------------------------------------------------------ */
     const themeModeStorageKey = 'weibo-dark-mode-fix-mode';
     const themeModes = ['dark', 'light', 'system'];
     const themeModeLabels = {
@@ -46,13 +190,44 @@
         return systemThemeQuery.matches ? 'dark' : 'light';
     }
 
+    let themeMenuId = null;
+    let feedMenuId = null;
+
+    // 菜单项标题需要随状态变化，因此注销旧项后重新注册；
+    // 不支持 GM_unregisterMenuCommand 的管理器会追加新项，属可接受的降级。
+    function registerMenu(id, label, handler) {
+        if (id !== null && typeof GM_unregisterMenuCommand === 'function') {
+            try {
+                GM_unregisterMenuCommand(id);
+            } catch (error) {
+                // 旧版管理器不支持注销，忽略即可。
+            }
+        }
+        return GM_registerMenuCommand(label, handler);
+    }
+
     function registerThemeMenu() {
-        GM_registerMenuCommand(`${menuPrefix}${themeModeLabels[themeMode]}`, () => {
+        themeMenuId = registerMenu(themeMenuId, `${menuPrefix}${themeModeLabels[themeMode]}`, () => {
             const index = themeModes.indexOf(themeMode);
             themeMode = themeModes[(index + 1) % themeModes.length];
             GM_setValue(themeModeStorageKey, themeMode);
             location.reload();
         });
+    }
+
+    // 广告过滤开关：即时生效，不刷新页面。
+    function registerFeedMenu() {
+        const label = `${feedMenuPrefix}${feedFilterEnabled ? feedMenuLabels.on : feedMenuLabels.off}`;
+        feedMenuId = registerMenu(feedMenuId, label, () => {
+            feedFilterEnabled = !feedFilterEnabled;
+            GM_setValue(feedFilterStorageKey, feedFilterEnabled);
+            registerFeedMenu();
+        });
+    }
+
+    function registerMenus() {
+        registerThemeMenu();
+        registerFeedMenu();
     }
 
     function setPreload(root, enabled) {
@@ -598,6 +773,15 @@
             html[${searchAttribute}] .m-layer[node-type="outer"] {
                 border-radius: 10px !important;
                 overflow: hidden !important;
+            }
+            /* 转发/评论弹窗的编辑器工具栏（表情、图片、话题等）展开后，内容会高于
+               弹窗写死的固定高度，被底边压住甚至裁掉。这里让含输入框的弹窗按内容
+               撑高，并放开 overflow，避免工具栏被截断。:has() 不支持的浏览器会整条
+               丢弃，安全降级，不影响高级搜索等其它弹层。 */
+            html[${searchAttribute}] .m-layer[node-type="outer"]:has(textarea[node-type="textEl"]) {
+                height: auto !important;
+                max-height: none !important;
+                overflow: visible !important;
             }
             html[${searchAttribute}] .m-layer[node-type="outer"] .header {
                 border-bottom-color: #353535 !important;
@@ -1552,6 +1736,6 @@
     } else {
         systemThemeQuery.addListener(scheduleRepair);
     }
-    registerThemeMenu();
+    registerMenus();
     repair();
 })();
